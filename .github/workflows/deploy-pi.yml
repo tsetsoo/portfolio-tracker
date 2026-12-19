@@ -1,30 +1,24 @@
-name: Deploy Pi
+name: Deploy
 
 on:
   push:
-    # main only: feature/portfolio-tracker is stale, and a push there would
-    # have built and deployed straight to the Pi.
     branches: [main]
-    # The armv7 build takes ~20 min under QEMU and restarts the Pi, so don't
-    # spend it on commits that cannot change the artifact. A commit touching
-    # both docs and code still builds — paths-ignore only skips when every
-    # changed path matches. Use workflow_dispatch to force a rebuild.
+    # A deploy rebuilds and restarts the service on the server host, so don't
+    # spend one on commits that cannot change it. A commit touching both docs
+    # and code still deploys: paths-ignore only skips when every changed path
+    # matches. Use workflow_dispatch to force one.
     paths-ignore:
       - "docs/**"
       - "**/*.md"
       - ".gitignore"
-      # Host-side scripts and units are copied to the Pi by hand and never
-      # reach the standalone tree, so editing one cannot change the artifact.
-      # deploy/pi/Dockerfile is deliberately not listed here.
-      - "deploy/**/*.sh"
-      - "deploy/**/*.service"
-      - "deploy/**/*.timer"
+      # Left from the Raspberry Pi and no longer used anywhere.
+      - "deploy/pi/**"
   pull_request:
     branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   # Scoped by ref: without this a pull-request run would cancel an in-flight
@@ -41,7 +35,6 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          # Match deploy/pi/Dockerfile's NODE_IMAGE.
           node-version: 22
           cache: npm
 
@@ -49,55 +42,25 @@ jobs:
 
       - run: npm test
 
-  deploy-pi:
-    name: Build armv7 (Buster) + publish pi-latest
-    # Gate the deploy: a red suite must not reach the Pi. The armv7 build costs
-    # ~20 min, so failing here also saves the runner time.
+  # The server host builds the release itself: every two minutes it reads this
+  # tag and, if it moved, builds that commit, switches to it and rolls back if
+  # the new one does not answer. Moving the tag is the whole deploy, so it only
+  # happens after the checks above pass. The tag keeps its old name because the
+  # host is configured to follow it. The armv7 build for the Raspberry Pi is
+  # gone: nothing runs there any more, and the pi-latest release assets are
+  # frozen at the last Pi build.
+  mark:
+    name: Move the deploy tag
     needs: test
-    # The suite also runs on pull requests; publishing must not.
+    # The suite also runs on pull requests; deploying must not.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build Next standalone for linux/arm/v7 (node:18-buster)
+      - name: Point pi-latest at this commit
         run: |
-          docker buildx build \
-            --platform linux/arm/v7 \
-            -f deploy/pi/Dockerfile \
-            --target export \
-            --output type=local,dest=./pi-dist \
-            .
-
-      - name: Pack release
-        run: |
-          test -f pi-dist/server.js
-          printf '%s\n' "${GITHUB_SHA}" > pi-dist/SHA
-          # Avoid 0700 dirs from Docker export — Pi service runs as user pi.
-          chmod -R a+rX pi-dist
-          tar -C pi-dist -czf portfolio-pi.tar.gz .
-          printf '%s\n' "${GITHUB_SHA}" > SHA
-          ls -lh portfolio-pi.tar.gz SHA
-          # sanity: tarball must contain the Next server entrypoint
-          tar -tzf portfolio-pi.tar.gz | grep -E '(^|/)server\.js$' >/dev/null
-
-      - name: Publish pi-latest release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if gh release view pi-latest >/dev/null 2>&1; then
-            gh release upload pi-latest portfolio-pi.tar.gz SHA --clobber
-          else
-            gh release create pi-latest portfolio-pi.tar.gz SHA \
-              --title "Pi deploy (rolling)" \
-              --notes "Rolling Next.js standalone artifact for raspberrypi (armv7 / Buster). Updated on every main push." \
-              --latest=false
-          fi
           git tag -f pi-latest "$GITHUB_SHA"
           git push -f origin refs/tags/pi-latest
