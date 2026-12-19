@@ -6,13 +6,16 @@ vi.mock("@/app/actions/alerts", () => ({
   deleteAlertAction: vi.fn(),
   toggleAlertAction: vi.fn(),
   runAlertsNowAction: vi.fn(),
+  updateAlertAction: vi.fn(),
 }));
 
 import {
   AlertsManager,
   buildCreateAlertInput,
   buildEmptyForm,
+  buildUpdateAlertInput,
   describeStatus,
+  formFromAlert,
   formatInstantUtc,
   nextFormAfterCreate,
   nextFormAfterKindChange,
@@ -431,5 +434,65 @@ describe("AlertsManager", () => {
     expect(html).toContain("above $100,000.00");
     expect(html).toContain("€97,100.00");
     expect(html).toContain("$97,100.00");
+  });
+
+  it("offers an Edit button on every alert row", () => {
+    const html = renderToStaticMarkup(
+      <AlertsManager
+        alerts={[alert(), alert({ id: "alert-2", symbol: "ETH" })]}
+        allowedCurrencies={ALLOWED_CURRENCIES}
+        telegramConfigured
+      />,
+    );
+    expect(html.match(/>Edit</g)).toHaveLength(2);
+  });
+
+  it("formFromAlert pre-fills the form, percent back in whole units", () => {
+    const form = formFromAlert(
+      alert({
+        kind: "percent_move",
+        direction: "down",
+        targetPrice: null,
+        percent: 0.075,
+        cooldownMinutes: 90,
+        label: "dip",
+        currency: "USD",
+      }),
+    );
+    expect(form).toMatchObject({
+      symbol: "BTC",
+      kind: "percent_move",
+      direction: "down",
+      percentWhole: "7.5",
+      cooldownMinutes: "90",
+      label: "dip",
+      currency: "USD",
+      resetBaseline: false,
+    });
+  });
+
+  it("buildUpdateAlertInput round-trips a threshold alert and drops identity fields", () => {
+    const input = buildUpdateAlertInput(formFromAlert(alert({ label: "tp" })));
+    expect(input).toEqual({
+      kind: "threshold",
+      direction: "above",
+      targetPrice: 100_000,
+      percentWhole: undefined,
+      cooldownMinutes: 1440,
+      label: "tp",
+      resetBaseline: false,
+    });
+  });
+
+  it("buildUpdateAlertInput only asks for a baseline reset on a percent alert", () => {
+    const threshold = { ...formFromAlert(alert()), resetBaseline: true };
+    expect(buildUpdateAlertInput(threshold).resetBaseline).toBe(false);
+    const percent = {
+      ...formFromAlert(
+        alert({ kind: "percent_move", direction: "up", targetPrice: null, percent: 0.05 }),
+      ),
+      resetBaseline: true,
+    };
+    expect(buildUpdateAlertInput(percent).resetBaseline).toBe(true);
   });
 });

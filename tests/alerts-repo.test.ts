@@ -10,6 +10,7 @@ import {
   recordCheck,
   recordFire,
   setAlertEnabled,
+  updateAlert,
 } from "@/lib/alerts/repo";
 import { migrate } from "@/lib/db/migrate";
 
@@ -333,5 +334,113 @@ describe("alerts repository", () => {
 
     expect(getAlert(db, alert.id)).toBeNull();
     expect(listAlerts(db)).toEqual([]);
+  });
+
+  describe("updateAlert", () => {
+    function firedThreshold() {
+      const alert = createAlert(db, {
+        symbol: "BTC",
+        assetClass: "crypto",
+        kind: "threshold",
+        direction: "above",
+        targetPrice: 100_000,
+        anchorPrice: 96_400,
+        currency: "EUR",
+        label: "old",
+      });
+      recordFire(db, alert.id, {
+        firedAt: "2026-08-21T00:00:00.000Z",
+        price: 100_500,
+        newAnchorPrice: null,
+      });
+      recordCheck(db, alert.id, {
+        checkedAt: "2026-08-21T00:10:00.000Z",
+        price: 100_600,
+        error: "Send failed: boom",
+      });
+      return alert;
+    }
+
+    it("changes the target and re-arms: clears last fire and error", () => {
+      const alert = firedThreshold();
+
+      const updated = updateAlert(db, alert.id, {
+        kind: "threshold",
+        direction: "below",
+        targetPrice: 90_000,
+        label: "stop loss",
+        cooldownMinutes: 60,
+      });
+
+      expect(updated.direction).toBe("below");
+      expect(updated.targetPrice).toBe(90_000);
+      expect(updated.label).toBe("stop loss");
+      expect(updated.cooldownMinutes).toBe(60);
+      expect(updated.lastFiredAt).toBeNull();
+      expect(updated.lastError).toBeNull();
+      // Untouched: identity, history, and the reference price.
+      expect(updated.symbol).toBe("BTC");
+      expect(updated.currency).toBe("EUR");
+      expect(updated.anchorPrice).toBe(96_400);
+      expect(updated.lastPrice).toBe(100_600);
+      expect(updated.createdAt).toBe(alert.createdAt);
+    });
+
+    it("keeps the cooldown state on a label/cooldown-only edit", () => {
+      const alert = firedThreshold();
+
+      const updated = updateAlert(db, alert.id, {
+        kind: "threshold",
+        direction: "above",
+        targetPrice: 100_000,
+        label: "  renamed  ",
+        cooldownMinutes: 30,
+      });
+
+      expect(updated.label).toBe("renamed");
+      expect(updated.cooldownMinutes).toBe(30);
+      expect(updated.lastFiredAt).toBe("2026-08-21T00:00:00.000Z");
+      expect(updated.lastError).toBe("Send failed: boom");
+    });
+
+    it("turns a threshold alert into a percent alert with a new anchor", () => {
+      const alert = firedThreshold();
+
+      const updated = updateAlert(db, alert.id, {
+        kind: "percent_move",
+        direction: "either",
+        percent: 0.1,
+        newAnchorPrice: 101_000,
+      });
+
+      expect(updated.kind).toBe("percent_move");
+      expect(updated.targetPrice).toBeNull();
+      expect(updated.percent).toBe(0.1);
+      expect(updated.anchorPrice).toBe(101_000);
+      expect(updated.label).toBeNull();
+      expect(updated.cooldownMinutes).toBe(1440);
+    });
+
+    it("refuses a pairing the schema forbids", () => {
+      const alert = firedThreshold();
+      expect(() =>
+        updateAlert(db, alert.id, {
+          kind: "threshold",
+          direction: "up",
+          targetPrice: 1,
+        }),
+      ).toThrow();
+      expect(getAlert(db, alert.id)?.direction).toBe("above");
+    });
+
+    it("throws for an unknown id", () => {
+      expect(() =>
+        updateAlert(db, "missing", {
+          kind: "threshold",
+          direction: "above",
+          targetPrice: 1,
+        }),
+      ).toThrow("Alert not found");
+    });
   });
 });

@@ -2,7 +2,12 @@ import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { acquirePassLock } from "@/lib/alerts/pass-lock";
-import { createAlert, getAlert, setAlertEnabled } from "@/lib/alerts/repo";
+import {
+  createAlert,
+  getAlert,
+  setAlertEnabled,
+  updateAlert,
+} from "@/lib/alerts/repo";
 import { runAlerts, runAlertsNow } from "@/lib/alerts/run";
 import type { AlertNotifier } from "@/lib/alerts/telegram";
 import { migrate } from "@/lib/db/migrate";
@@ -76,6 +81,99 @@ describe("runAlerts", () => {
 
   afterEach(() => {
     db.close();
+  });
+
+  describe("when the alert is edited mid-pass", () => {
+    function percentAlert() {
+      return createAlert(db, {
+        symbol: "BTC",
+        assetClass: "crypto",
+        kind: "percent_move",
+        direction: "either",
+        percent: 0.05,
+        anchorPrice: 100_000,
+        currency: "EUR",
+      });
+    }
+
+    it("does not record the old condition's fire onto the edited alert", async () => {
+      const alert = percentAlert();
+      const notifier: AlertNotifier & { sent: string[] } = {
+        sent: [],
+        async send(text) {
+          this.sent.push(text);
+          // The user saves an edit while the message is in flight.
+          updateAlert(db, alert.id, {
+            kind: "threshold",
+            direction: "above",
+            targetPrice: 150_000,
+          });
+        },
+      };
+
+      const result = await runAlerts({
+        db,
+        quotes: fakeQuotes({ BTC: fresh(110_000) }).service,
+        notifier,
+        now: NOW,
+      });
+
+      expect(result.fired).toBe(1);
+      const after = getAlert(db, alert.id)!;
+      expect(after.kind).toBe("threshold");
+      expect(after.lastFiredAt).toBeNull();
+      expect(after.anchorPrice).toBe(100_000);
+      expect(after.lastCheckedAt).toBeNull();
+    });
+
+    it("does not announce a condition edited away while quotes loaded", async () => {
+      const alert = percentAlert();
+      const { service } = fakeQuotes({ BTC: fresh(110_000) });
+      const quotes: QuoteService = {
+        ...service,
+        async getCryptoQuotes(symbols, opts) {
+          updateAlert(db, alert.id, {
+            kind: "percent_move",
+            direction: "either",
+            percent: 0.05,
+            newAnchorPrice: 109_000,
+          });
+          return service.getCryptoQuotes(symbols, opts);
+        },
+      };
+      const notifier = fakeNotifier();
+
+      const result = await runAlerts({ db, quotes, notifier, now: NOW });
+
+      expect(notifier.sent).toEqual([]);
+      expect(result.fired).toBe(0);
+      const after = getAlert(db, alert.id)!;
+      expect(after.anchorPrice).toBe(109_000);
+      expect(after.lastFiredAt).toBeNull();
+    });
+
+    it("keeps the error the edit cleared, but still records the price", async () => {
+      const alert = percentAlert();
+      const { service } = fakeQuotes({ BTC: { ...fresh(101_000), stale: true } });
+      const quotes: QuoteService = {
+        ...service,
+        async getCryptoQuotes(symbols, opts) {
+          updateAlert(db, alert.id, {
+            kind: "threshold",
+            direction: "below",
+            targetPrice: 90_000,
+          });
+          return service.getCryptoQuotes(symbols, opts);
+        },
+      };
+
+      await runAlerts({ db, quotes, notifier: fakeNotifier(), now: NOW });
+
+      const after = getAlert(db, alert.id)!;
+      expect(after.lastError).toBeNull();
+      expect(after.lastCheckedAt).toBe(NOW.toISOString());
+      expect(after.lastPrice).toBe(101_000);
+    });
   });
 
   function thresholdAlert(symbol: string, target: number) {

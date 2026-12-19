@@ -4,6 +4,7 @@ import type Database from "better-sqlite3";
 import type {
   AlertDirection,
   AlertKind,
+  AlertUpdate,
   NewAlert,
   PriceAlert,
 } from "@/lib/alerts/types";
@@ -149,22 +150,145 @@ export function setAlertEnabled(
   ).run(enabled ? 1 : 0, enabled ? 1 : 0, id);
 }
 
+/**
+ * Rewrites an alert's condition, cooldown and label. Symbol, asset class and
+ * currency are fixed: changing any of them makes a different alert, so that
+ * stays delete-and-recreate.
+ *
+ * When the condition itself changes (kind, direction, target or percent),
+ * last_fired_at and last_error are cleared: the cooldown and any error
+ * belonged to the old condition, and the new one should be checked on
+ * the very next pass. A cooldown- or label-only edit leaves both alone.
+ *
+ * newAnchorPrice re-anchors (percent baseline); null keeps the current one.
+ * The SQL CHECK still guards the kind/direction/field pairing.
+ */
+export function updateAlert(
+  db: Database.Database,
+  id: string,
+  patch: AlertUpdate,
+): PriceAlert {
+  const current = getAlert(db, id);
+  if (!current) throw new Error("Alert not found");
+
+  const targetPrice =
+    patch.kind === "threshold" ? (patch.targetPrice ?? null) : null;
+  const percent = patch.kind === "percent_move" ? (patch.percent ?? null) : null;
+  const conditionChanged =
+    patch.kind !== current.kind ||
+    patch.direction !== current.direction ||
+    targetPrice !== current.targetPrice ||
+    percent !== current.percent ||
+    (patch.newAnchorPrice != null && patch.newAnchorPrice > 0);
+
+  const newAnchorPrice =
+    patch.newAnchorPrice != null && patch.newAnchorPrice > 0
+      ? patch.newAnchorPrice
+      : null;
+  const now = new Date().toISOString();
+
+  db.prepare(
+    `UPDATE price_alerts
+        SET kind = ?,
+            direction = ?,
+            target_price = ?,
+            percent = ?,
+            anchor_price = COALESCE(?, anchor_price),
+            anchor_at = COALESCE(?, anchor_at),
+            label = ?,
+            cooldown_minutes = ?,
+            last_fired_at = CASE WHEN ? THEN NULL ELSE last_fired_at END,
+            last_error = CASE WHEN ? THEN NULL ELSE last_error END
+      WHERE id = ?`,
+  ).run(
+    patch.kind,
+    patch.direction,
+    targetPrice,
+    percent,
+    newAnchorPrice,
+    newAnchorPrice === null ? null : now,
+    patch.label?.trim() || null,
+    patch.cooldownMinutes ?? current.cooldownMinutes,
+    conditionChanged ? 1 : 0,
+    conditionChanged ? 1 : 0,
+    id,
+  );
+
+  const updated = getAlert(db, id);
+  if (!updated) throw new Error("Alert update did not persist");
+  return updated;
+}
+
 export function deleteAlert(db: Database.Database, id: string): void {
   db.prepare("DELETE FROM price_alerts WHERE id = ?").run(id);
 }
 
+/**
+ * The fields a pass's verdict depends on. A pass reads its alerts once and
+ * then waits on quote fetches and the Telegram send, so the alert can be
+ * edited in the meantime; writing that pass's verdict onto the edited alert
+ * would put the new condition in a cooldown it never earned and overwrite a
+ * baseline the user just chose.
+ */
+export type EvaluatedCondition = Pick<
+  PriceAlert,
+  "kind" | "direction" | "targetPrice" | "percent" | "anchorPrice"
+>;
+
+const SAME_CONDITION = `kind = ? AND direction = ? AND target_price IS ?
+  AND percent IS ? AND anchor_price IS ?`;
+
+function conditionParams(c: EvaluatedCondition) {
+  return [c.kind, c.direction, c.targetPrice, c.percent, c.anchorPrice];
+}
+
+/** True while the alert still exists with the condition a pass evaluated. */
+export function hasCondition(
+  db: Database.Database,
+  id: string,
+  evaluated: EvaluatedCondition,
+): boolean {
+  return (
+    db
+      .prepare(`SELECT 1 FROM price_alerts WHERE id = ? AND ${SAME_CONDITION}`)
+      .get(id, ...conditionParams(evaluated)) !== undefined
+  );
+}
+
+/**
+ * The check time and price are facts whatever the condition, so they are
+ * always written. The error is the old condition's verdict: when `evaluated`
+ * is given and no longer matches, the error is left as the edit set it.
+ */
 export function recordCheck(
   db: Database.Database,
   id: string,
   check: { checkedAt: string; price: number | null; error: string | null },
+  evaluated?: EvaluatedCondition,
 ): void {
+  if (!evaluated) {
+    db.prepare(
+      `UPDATE price_alerts
+          SET last_checked_at = ?,
+              last_price = COALESCE(?, last_price),
+              last_error = ?
+        WHERE id = ?`,
+    ).run(check.checkedAt, check.price, check.error, id);
+    return;
+  }
   db.prepare(
     `UPDATE price_alerts
         SET last_checked_at = ?,
             last_price = COALESCE(?, last_price),
-            last_error = ?
+            last_error = CASE WHEN ${SAME_CONDITION} THEN ? ELSE last_error END
       WHERE id = ?`,
-  ).run(check.checkedAt, check.price, check.error, id);
+  ).run(
+    check.checkedAt,
+    check.price,
+    ...conditionParams(evaluated),
+    check.error,
+    id,
+  );
 }
 
 /**
@@ -180,6 +304,7 @@ export function recordFire(
   db: Database.Database,
   id: string,
   fire: { firedAt: string; price: number; newAnchorPrice: number | null },
+  evaluated?: EvaluatedCondition,
 ): void {
   const newAnchorPrice =
     fire.newAnchorPrice != null && fire.newAnchorPrice > 0
@@ -194,7 +319,7 @@ export function recordFire(
             last_error = NULL,
             anchor_price = COALESCE(?, anchor_price),
             anchor_at = COALESCE(?, anchor_at)
-      WHERE id = ?`,
+      WHERE id = ?${evaluated ? ` AND ${SAME_CONDITION}` : ""}`,
   ).run(
     fire.firedAt,
     fire.firedAt,
@@ -202,5 +327,6 @@ export function recordFire(
     newAnchorPrice,
     newAnchorPrice === null ? null : fire.firedAt,
     id,
+    ...(evaluated ? conditionParams(evaluated) : []),
   );
 }
