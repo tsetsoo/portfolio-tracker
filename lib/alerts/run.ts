@@ -4,7 +4,12 @@ import type Database from "better-sqlite3";
 
 import { evaluateAlert } from "@/lib/alerts/evaluate";
 import { acquirePassLock, releasePassLock } from "@/lib/alerts/pass-lock";
-import { listArmedAlerts, recordCheck, recordFire } from "@/lib/alerts/repo";
+import {
+  hasCondition,
+  listArmedAlerts,
+  recordCheck,
+  recordFire,
+} from "@/lib/alerts/repo";
 import {
   createTelegramNotifier,
   formatAlertMessage,
@@ -131,7 +136,7 @@ export async function runAlerts(opts: {
         checkedAt,
         price: null,
         error: `No quote available for ${alert.symbol}`,
-      });
+      }, alert);
       continue;
     }
 
@@ -145,7 +150,7 @@ export async function runAlerts(opts: {
         checkedAt,
         price: null,
         error: `Invalid price for ${alert.symbol}: ${quote.price}`,
-      });
+      }, alert);
       continue;
     }
 
@@ -166,9 +171,13 @@ export async function runAlerts(opts: {
         checkedAt,
         price: quoteCurrency === alert.currency ? quote.price : null,
         error: decision.detail,
-      });
+      }, alert);
       continue;
     }
+
+    // The alert may have been edited while quotes were loading. Its new
+    // condition gets its own check next pass; don't announce the old one.
+    if (!hasCondition(opts.db, alert.id, alert)) continue;
 
     try {
       await opts.notifier.send(formatAlertMessage(alert, quote.price));
@@ -180,7 +189,7 @@ export async function runAlerts(opts: {
         checkedAt,
         price: quote.price,
         error: `Send failed: ${errorMessage(error)}`,
-      });
+      }, alert);
       continue;
     }
 
@@ -189,7 +198,7 @@ export async function runAlerts(opts: {
       firedAt: checkedAt,
       price: quote.price,
       newAnchorPrice: decision.nextAnchorPrice,
-    });
+    }, alert);
   }
 
   return { checked: alerts.length, fired, errors };

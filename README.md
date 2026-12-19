@@ -91,8 +91,11 @@ without sending anything.
 
 #### Known limitations
 
-- **No edit action.** Changing an alert means deleting it and creating a new
-  one, which resets a percent alert's anchor to the price at re-create time.
+- **Editing.** An alert's condition, cooldown and label can be edited in
+  place. Changing the condition re-arms it (clears the cooldown). A percent
+  alert keeps its baseline unless you tick "measure from the current price";
+  turning a threshold alert into a percent alert always re-measures. Symbol,
+  asset class and currency are fixed: delete and re-create to change those.
 - **An alert's currency is frozen at create time.** Changing the portfolio base
   currency in Settings leaves existing alerts pinned to the old currency, and
   every pass then records `Quote currency … does not match alert currency …`

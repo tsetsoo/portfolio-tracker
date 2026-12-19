@@ -23,8 +23,12 @@ vi.mock("@/lib/quotes/service", () => ({
   createQuoteService: () => quoteServiceRef.current,
 }));
 
-import { createAlertAction, type CreateAlertInput } from "@/app/actions/alerts";
-import { listAlerts } from "@/lib/alerts/repo";
+import {
+  createAlertAction,
+  updateAlertAction,
+  type CreateAlertInput,
+} from "@/app/actions/alerts";
+import { getAlert, listAlerts } from "@/lib/alerts/repo";
 import { migrate } from "@/lib/db/migrate";
 
 function fresh(price: number, currency = "EUR"): Quote {
@@ -240,5 +244,161 @@ describe("createAlertAction", () => {
     expect(result).toEqual({ ok: true });
     const [alert] = listAlerts(db);
     expect(alert.currency).toBe("EUR");
+  });
+});
+
+describe("updateAlertAction", () => {
+  let db: Database.Database;
+  let quoteCalls: number;
+
+  function countingQuotes(quote: Quote): QuoteService {
+    const inner = quotesReturning(quote);
+    return {
+      ...inner,
+      async getQuote(...args) {
+        quoteCalls += 1;
+        return inner.getQuote(...args);
+      },
+      async getCryptoQuotes(...args) {
+        quoteCalls += 1;
+        return inner.getCryptoQuotes(...args);
+      },
+    };
+  }
+
+  async function existing(overrides: Partial<CreateAlertInput> = {}) {
+    quoteServiceRef.current = countingQuotes(fresh(96_400));
+    expect(await createAlertAction(baseInput(overrides))).toEqual({ ok: true });
+    quoteCalls = 0;
+    return listAlerts(db)[0];
+  }
+
+  beforeEach(() => {
+    db = new Database(":memory:");
+    db.pragma("foreign_keys = ON");
+    migrate(db);
+    dbRef.current = db;
+    quoteCalls = 0;
+  });
+
+  afterEach(() => {
+    db.close();
+    dbRef.current = null;
+    quoteServiceRef.current = null;
+  });
+
+  it("edits a threshold alert without pricing the symbol", async () => {
+    const alert = await existing();
+
+    const result = await updateAlertAction(alert.id, {
+      kind: "threshold",
+      direction: "below",
+      targetPrice: 80_000,
+      cooldownMinutes: 60,
+      label: "stop",
+    });
+
+    expect(result).toEqual({ ok: true });
+    expect(quoteCalls).toBe(0);
+    const updated = getAlert(db, alert.id)!;
+    expect(updated.direction).toBe("below");
+    expect(updated.targetPrice).toBe(80_000);
+    expect(updated.cooldownMinutes).toBe(60);
+    expect(updated.label).toBe("stop");
+  });
+
+  it("validates like create, before touching anything", async () => {
+    const alert = await existing();
+
+    expect(
+      await updateAlertAction(alert.id, {
+        kind: "threshold",
+        direction: "above",
+        targetPrice: -1,
+      }),
+    ).toEqual({ ok: false, error: "Target price must be above zero" });
+    expect(
+      await updateAlertAction(alert.id, {
+        kind: "threshold",
+        direction: "above",
+        targetPrice: 1,
+        cooldownMinutes: 0,
+      }),
+    ).toMatchObject({ ok: false });
+    expect(getAlert(db, alert.id)!.targetPrice).toBe(100_000);
+  });
+
+  it("converts the whole percent and keeps the baseline unless asked", async () => {
+    const alert = await existing({
+      kind: "percent_move",
+      direction: "either",
+      targetPrice: undefined,
+      percentWhole: 5,
+    });
+    quoteServiceRef.current = countingQuotes(fresh(120_000));
+
+    await updateAlertAction(alert.id, {
+      kind: "percent_move",
+      direction: "up",
+      percentWhole: 7.5,
+    });
+    let updated = getAlert(db, alert.id)!;
+    expect(updated.percent).toBeCloseTo(0.075);
+    expect(updated.anchorPrice).toBe(96_400);
+    expect(quoteCalls).toBe(0);
+
+    await updateAlertAction(alert.id, {
+      kind: "percent_move",
+      direction: "up",
+      percentWhole: 7.5,
+      resetBaseline: true,
+    });
+    updated = getAlert(db, alert.id)!;
+    expect(updated.anchorPrice).toBe(120_000);
+    expect(quoteCalls).toBe(1);
+  });
+
+  it("always re-anchors when a threshold alert becomes a percent alert", async () => {
+    const alert = await existing();
+    quoteServiceRef.current = countingQuotes(fresh(110_000));
+
+    const result = await updateAlertAction(alert.id, {
+      kind: "percent_move",
+      direction: "either",
+      percentWhole: 5,
+    });
+
+    expect(result).toEqual({ ok: true });
+    const updated = getAlert(db, alert.id)!;
+    expect(updated.kind).toBe("percent_move");
+    expect(updated.targetPrice).toBeNull();
+    expect(updated.anchorPrice).toBe(110_000);
+  });
+
+  it("refuses to re-anchor on a stale quote and leaves the alert alone", async () => {
+    const alert = await existing();
+    quoteServiceRef.current = countingQuotes({
+      ...fresh(110_000),
+      stale: true,
+    });
+
+    const result = await updateAlertAction(alert.id, {
+      kind: "percent_move",
+      direction: "either",
+      percentWhole: 5,
+    });
+
+    expect(result).toMatchObject({ ok: false });
+    expect(getAlert(db, alert.id)!.kind).toBe("threshold");
+  });
+
+  it("reports a deleted alert", async () => {
+    expect(
+      await updateAlertAction("gone", {
+        kind: "threshold",
+        direction: "above",
+        targetPrice: 1,
+      }),
+    ).toEqual({ ok: false, error: "That alert no longer exists" });
   });
 });

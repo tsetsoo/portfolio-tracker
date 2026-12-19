@@ -41,3 +41,15 @@ export interface NewAlert {
   label?: string | null;
   cooldownMinutes?: number;
 }
+
+export interface AlertUpdate {
+  kind: AlertKind;
+  direction: AlertDirection;
+  targetPrice?: number | null;
+  /** Fraction, not whole percent: 0.05 means 5%. */
+  percent?: number | null;
+  /** A fresh baseline for a percent alert; null/undefined keeps the current one. */
+  newAnchorPrice?: number | null;
+  label?: string | null;
+  cooldownMinutes?: number;
+}

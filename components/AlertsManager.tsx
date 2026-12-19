@@ -1,14 +1,16 @@
 "use client";
 
-import { useEffect, useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 
 import {
   createAlertAction,
   deleteAlertAction,
   runAlertsNowAction,
   toggleAlertAction,
+  updateAlertAction,
   type ActionResult,
   type CreateAlertInput,
+  type UpdateAlertInput,
 } from "@/app/actions/alerts";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
@@ -29,6 +31,8 @@ type FormState = {
   cooldownMinutes: string;
   label: string;
   currency: string;
+  /** Edit mode only: re-measure a percent alert from the current price. */
+  resetBaseline?: boolean;
 };
 
 const DEFAULT_DIRECTION: Record<
@@ -57,6 +61,47 @@ export function buildEmptyForm(allowedCurrencies: string[]): FormState {
     cooldownMinutes: "1440",
     label: "",
     currency: allowedCurrencies[0],
+    resetBaseline: false,
+  };
+}
+
+/**
+ * The form pre-filled from an existing alert, for editing it. The percent
+ * field is converted back to the whole percent the user types.
+ */
+export function formFromAlert(alert: PriceAlert): FormState {
+  return {
+    symbol: alert.symbol,
+    assetClass: alert.assetClass,
+    kind: alert.kind,
+    direction: alert.direction,
+    targetPrice: alert.targetPrice == null ? "" : String(alert.targetPrice),
+    percentWhole:
+      alert.percent == null
+        ? "5"
+        : String(Number((alert.percent * 100).toFixed(4))),
+    cooldownMinutes: String(alert.cooldownMinutes),
+    label: alert.label ?? "",
+    currency: alert.currency,
+    resetBaseline: false,
+  };
+}
+
+/**
+ * The `UpdateAlertInput` an edit form stands for. Symbol, asset class and
+ * currency are left out: they are fixed once an alert exists.
+ */
+export function buildUpdateAlertInput(form: FormState): UpdateAlertInput {
+  const { kind, direction, targetPrice, percentWhole, cooldownMinutes, label } =
+    buildCreateAlertInput(form);
+  return {
+    kind,
+    direction,
+    targetPrice,
+    percentWhole,
+    cooldownMinutes,
+    label,
+    resetBaseline: form.kind === "percent_move" && form.resetBaseline === true,
   };
 }
 
@@ -200,6 +245,9 @@ export function AlertsManager({
   // that render is identical in both places; flips true only after mount,
   // once it's safe to compute anything from Date.now() or toLocaleString().
   const [mounted, setMounted] = useState(false);
+  // The alert being edited, or null when the form creates a new one.
+  const [editing, setEditing] = useState<PriceAlert | null>(null);
+  const formRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setMounted(true);
@@ -226,7 +274,33 @@ export function AlertsManager({
     });
   }
 
+  function startEdit(alert: PriceAlert) {
+    setEditing(alert);
+    setForm(formFromAlert(alert));
+    setMessage(null);
+    formRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  }
+
+  function cancelEdit() {
+    setEditing(null);
+    setForm(buildEmptyForm(allowedCurrencies));
+  }
+
   function submit() {
+    if (editing) {
+      const id = editing.id;
+      const input = buildUpdateAlertInput(form);
+      startTransition(async () => {
+        const result = await updateAlertAction(id, input);
+        setMessage(result.ok ? "Alert updated." : result.error);
+        if (result.ok) {
+          setEditing(null);
+          setForm(buildEmptyForm(allowedCurrencies));
+        }
+      });
+      return;
+    }
+
     const input = buildCreateAlertInput(form);
 
     startTransition(async () => {
@@ -240,6 +314,9 @@ export function AlertsManager({
 
   const showCurrencyPicker = allowedCurrencies.length > 1;
   const displayCurrency = form.currency;
+  // A threshold alert's stored reference is its create-time price, which is
+  // no baseline for a percent move: switching kind always re-measures.
+  const baselineForced = editing != null && editing.kind !== "percent_move";
 
   return (
     <div className="grid gap-5">
@@ -251,7 +328,11 @@ export function AlertsManager({
       )}
 
       <Card>
-        <SectionHeading title="Add an alert" />
+        <div ref={formRef} className="scroll-mt-4">
+          <SectionHeading
+            title={editing ? `Edit ${editing.symbol} alert` : "Add an alert"}
+          />
+        </div>
         <form action={submit} className={`grid gap-3 p-5 ${FIELD_CONTROL}`}>
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="grid gap-1.5">
@@ -259,6 +340,7 @@ export function AlertsManager({
               <input
                 name="symbol"
                 required
+                disabled={editing != null}
                 placeholder="BTC"
                 value={form.symbol}
                 onChange={(event) => updateForm("symbol", event.target.value)}
@@ -268,6 +350,7 @@ export function AlertsManager({
               <span className="eyebrow">Asset class</span>
               <select
                 name="assetClass"
+                disabled={editing != null}
                 value={form.assetClass}
                 onChange={(event) =>
                   updateForm(
@@ -324,6 +407,7 @@ export function AlertsManager({
                 <span className="eyebrow">Currency</span>
                 <select
                   name="currency"
+                  disabled={editing != null}
                   value={form.currency}
                   onChange={(event) =>
                     updateForm("currency", event.target.value)
@@ -381,6 +465,27 @@ export function AlertsManager({
                 }
               />
             </label>
+            {editing && form.kind === "percent_move" && (
+              <label className="flex items-center gap-2 sm:col-span-2">
+                <input
+                  type="checkbox"
+                  name="resetBaseline"
+                  className="!h-4 !min-h-0 !w-4 !p-0"
+                  checked={baselineForced || form.resetBaseline === true}
+                  disabled={baselineForced}
+                  onChange={(event) =>
+                    updateForm("resetBaseline", event.target.checked)
+                  }
+                />
+                <span className="text-[11px] text-dim">
+                  {baselineForced
+                    ? "Measured from the current price (it was a threshold alert)"
+                    : editing.anchorPrice == null
+                      ? "Measure from the current price"
+                      : `Measure from the current price instead of ${formatMoney(editing.anchorPrice, editing.currency)}`}
+                </span>
+              </label>
+            )}
             <label className="grid gap-1.5 sm:col-span-2">
               <span className="eyebrow">Label (optional)</span>
               <input
@@ -394,8 +499,13 @@ export function AlertsManager({
 
           <div className="flex items-center gap-2">
             <Button variant="primary" type="submit" disabled={isPending}>
-              Add alert
+              {editing ? "Save changes" : "Add alert"}
             </Button>
+            {editing && (
+              <Button disabled={isPending} onClick={cancelEdit}>
+                Cancel
+              </Button>
+            )}
             <Button
               disabled={isPending}
               onClick={() =>
@@ -419,12 +529,13 @@ export function AlertsManager({
             trades in &mdash; a US listing quotes in USD, and asking for EUR
             makes the lookup try <code>.DE</code>/<code>.PA</code>/
             <code>.AS</code>/<code>.MI</code> first, which can resolve to a
-            different instrument with the same ticker. There is no edit:
-            change an alert by deleting and re-creating it, which resets a
-            percent alert&rsquo;s baseline. An alert&rsquo;s currency is
-            frozen at create time, so changing the portfolio base currency
-            strands existing alerts on a currency mismatch until you
-            re-create them.
+            different instrument with the same ticker. Editing an alert
+            changes its condition, cooldown and label; changing the
+            condition re-arms it straight away. Symbol, asset class and
+            currency are fixed once created &mdash; delete and re-create to
+            change those. An alert&rsquo;s currency is frozen at create
+            time, so changing the portfolio base currency strands existing
+            alerts on a currency mismatch until you re-create them.
           </p>
         </form>
       </Card>
@@ -450,7 +561,10 @@ export function AlertsManager({
             }
           >
             {alerts.map((alert) => (
-              <tr key={alert.id}>
+              <tr
+                key={alert.id}
+                className={editing?.id === alert.id ? "bg-elevated" : undefined}
+              >
                 <td>
                   <span className="font-mono">{alert.symbol}</span>
                   {alert.label && (
@@ -488,6 +602,12 @@ export function AlertsManager({
                   <div className="flex justify-end gap-2">
                     <Button
                       disabled={isPending}
+                      onClick={() => startEdit(alert)}
+                    >
+                      Edit
+                    </Button>
+                    <Button
+                      disabled={isPending}
                       onClick={() =>
                         run(async () => {
                           await toggleAlertAction(alert.id, !alert.enabled);
@@ -501,6 +621,7 @@ export function AlertsManager({
                       disabled={isPending}
                       onClick={() =>
                         run(async () => {
+                          if (editing?.id === alert.id) cancelEdit();
                           await deleteAlertAction(alert.id);
                         })
                       }
