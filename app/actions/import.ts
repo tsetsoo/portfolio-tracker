@@ -28,6 +28,8 @@ import {
   commitImportWithBatch,
   type CommitImportMeta,
 } from "@/lib/import/commit-with-batch";
+import { previewRevolutXImport } from "@/lib/revolutx/commit";
+import type { RevolutXTradeRow } from "@/lib/revolutx/parse";
 
 function revalidateImportPaths() {
   revalidatePath("/");
@@ -110,6 +112,23 @@ export async function commitCryptoComRows(
   });
   revalidateImportPaths();
   revalidatePath("/wallets");
+  return result;
+}
+
+export async function previewRevolutXCsv(csvText: string) {
+  return previewRevolutXImport(getDb(), csvText);
+}
+
+export async function commitRevolutXRows(
+  rows: RevolutXTradeRow[],
+  meta: ImportCommitMetaInput,
+) {
+  const result = commitImportWithBatch(getDb(), rows, {
+    ...meta,
+    broker: "revolutx",
+    sourceDetail: meta.sourceDetail ?? "statement",
+  });
+  revalidateImportPaths();
   return result;
 }
 

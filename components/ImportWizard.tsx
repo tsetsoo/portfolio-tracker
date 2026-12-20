@@ -6,9 +6,11 @@ import {
   commitBinanceRows,
   commitCryptoComRows,
   commitIbkrRows,
+  commitRevolutXRows,
   previewBinanceCsv,
   previewCryptoComCsv,
   previewIbkrCsv,
+  previewRevolutXCsv,
 } from "@/app/actions/import";
 import { Button } from "@/components/ui/Button";
 import type {
@@ -21,15 +23,17 @@ import { suggestImportBatchName } from "@/lib/import/batch-names";
 import type { CommitImportMeta } from "@/lib/import/commit-with-batch";
 import { combineCsvTexts } from "@/lib/import/combine-csv";
 import { summarizeImportNotes } from "@/lib/import/notes";
+import type { RevolutXImportPreview } from "@/lib/revolutx/commit";
 
 import styles from "./ImportWizard.module.css";
 
-type Broker = "ibkr" | "binance" | "cryptocom";
+type Broker = "ibkr" | "binance" | "cryptocom" | "revolutx";
 
 type Preview =
   | IbkrImportPreview
   | BinanceImportPreview
-  | CryptoComImportPreview;
+  | CryptoComImportPreview
+  | RevolutXImportPreview;
 
 type ImportMetaInput = Omit<CommitImportMeta, "broker">;
 
@@ -37,6 +41,7 @@ const BROKER_LABELS: Record<Broker, string> = {
   ibkr: "Interactive Brokers",
   binance: "Binance",
   cryptocom: "Crypto.com",
+  revolutx: "Revolut X",
 };
 
 const BINANCE_FORMAT_COPY: Record<
@@ -67,6 +72,7 @@ function sourceDetailFor(
 ): string {
   if (broker === "binance") return binanceFormat;
   if (broker === "ibkr") return "trades";
+  if (broker === "revolutx") return "statement";
   return "app";
 }
 
@@ -83,6 +89,13 @@ function brokerCopy(
   }
   if (broker === "binance") {
     return { ...BINANCE_FORMAT_COPY[binanceFormat], assetLabel: "Asset" };
+  }
+  if (broker === "revolutx") {
+    return {
+      title: "Select Revolut X account statement CSV",
+      hint: "Revolut X → Profile → Account statement → Excel/CSV, covering all time. Buys become lots at the statement's value plus fee; Learn rewards become zero-cost lots; sells FIFO-net against both. Withdrawals reduce lots too. Fiat rows (deposits, EUR↔USD conversions) are skipped. Importing a later statement adds new buys and applies new sells to the lots already imported.",
+      assetLabel: "Asset",
+    };
   }
   return {
     title: "Select Crypto.com CSV(s)",
@@ -103,6 +116,8 @@ async function previewForBroker(
       return previewBinanceCsv(text, binanceFormat);
     case "cryptocom":
       return previewCryptoComCsv(text);
+    case "revolutx":
+      return previewRevolutXCsv(text);
   }
 }
 
@@ -113,7 +128,7 @@ async function commitForBroker(
   binanceFormat: BinanceImportFormat,
   preview: Preview,
   csvText: string,
-): Promise<{ inserted: number }> {
+): Promise<{ inserted: number; updated?: number; closed?: number }> {
   switch (broker) {
     case "ibkr":
       return commitIbkrRows(rows as never, meta);
@@ -133,6 +148,28 @@ async function commitForBroker(
         csvText,
         withdrawals: cdcPreview.withdrawals,
       });
+    }
+    case "revolutx": {
+      const rxPreview = preview as RevolutXImportPreview;
+      return commitRevolutXRows(
+        [
+          ...rxPreview.toInsert,
+          // Strip the display-only field before it crosses to the server.
+          ...rxPreview.toUpdate.map((row) => ({
+            symbol: row.symbol,
+            quantity: row.quantity,
+            costPerUnit: row.costPerUnit,
+            costCurrency: row.costCurrency,
+            purchasedAt: row.purchasedAt,
+            fees: row.fees,
+            externalTradeId: row.externalTradeId,
+          })),
+        ],
+        {
+          ...meta,
+          closedTradeIds: rxPreview.toClose.map((lot) => lot.externalTradeId),
+        },
+      );
     }
   }
 }
@@ -156,10 +193,19 @@ export function ImportWizard() {
     preview && "withdrawals" in preview && preview.withdrawals
       ? preview.withdrawals.length
       : 0;
+  const reconcile =
+    preview && "toClose" in preview
+      ? { updates: preview.toUpdate, closes: preview.toClose }
+      : null;
+  const reconcileCount = reconcile
+    ? reconcile.updates.length + reconcile.closes.length
+    : 0;
+  const hasChanges =
+    (preview?.toInsert.length ?? 0) > 0 ||
+    withdrawalCount > 0 ||
+    reconcileCount > 0;
   const canCommit =
-    Boolean(preview) &&
-    ((preview?.toInsert.length ?? 0) > 0 || withdrawalCount > 0) &&
-    importName.trim().length > 0;
+    Boolean(preview) && hasChanges && importName.trim().length > 0;
 
   function resetFile() {
     setPreview(null);
@@ -223,8 +269,7 @@ export function ImportWizard() {
   }
 
   function confirmImport() {
-    if (!preview || !importName.trim()) return;
-    if (preview.toInsert.length === 0 && withdrawalCount === 0) return;
+    if (!preview || !importName.trim() || !hasChanges) return;
 
     const notes = preview.errors.map((error) => error.message);
     const meta: ImportMetaInput = {
@@ -251,8 +296,14 @@ export function ImportWizard() {
           withdrawalCount > 0
             ? ` ${withdrawalCount} withdrawal${withdrawalCount === 1 ? "" : "s"} recorded for Wallets.`
             : "";
+        const reconcileNote = [
+          result.updated ? `${result.updated} reduced by later sells` : "",
+          result.closed ? `${result.closed} sold-out removed` : "",
+        ]
+          .filter(Boolean)
+          .join(", ");
         setMessage(
-          `${result.inserted} ${result.inserted === 1 ? "lot" : "lots"} imported as “${importName.trim()}”.${withdrawalNote}`,
+          `${result.inserted} ${result.inserted === 1 ? "lot" : "lots"} imported as “${importName.trim()}”.${reconcileNote ? ` Existing lots: ${reconcileNote}.` : ""}${withdrawalNote}`,
         );
         setPreview({
           ...preview,
@@ -261,6 +312,7 @@ export function ImportWizard() {
           ...(broker === "cryptocom" && "withdrawals" in preview
             ? { withdrawals: [] }
             : {}),
+          ...("toClose" in preview ? { toUpdate: [], toClose: [] } : {}),
         });
       } catch (error) {
         setMessage(
@@ -372,7 +424,9 @@ export function ImportWizard() {
           className={styles.hiddenInput}
           type="file"
           accept=".csv,text/csv"
-          multiple
+          // A Revolut X statement is all-time; combining two would number
+          // their overlapping rows as separate trades.
+          multiple={broker !== "revolutx"}
           onChange={(event) => chooseFiles(event.target.files)}
         />
         <button
@@ -405,6 +459,16 @@ export function ImportWizard() {
             <span>
               <strong>{preview.duplicates.length}</strong> duplicates
             </span>
+            {reconcile && (
+              <>
+                <span>
+                  <strong>{reconcile.updates.length}</strong> to reduce
+                </span>
+                <span>
+                  <strong>{reconcile.closes.length}</strong> to remove
+                </span>
+              </>
+            )}
             {noteSummary && (
               <>
                 <span>
@@ -461,6 +525,43 @@ export function ImportWizard() {
             <p className={styles.empty}>No new trades found in this file.</p>
           )}
 
+          {reconcile && reconcileCount > 0 && (
+            <div className={styles.tableScroll}>
+              <table className={styles.table}>
+                <thead>
+                  <tr>
+                    <th>Stored lot</th>
+                    <th>Bought</th>
+                    <th className={styles.numeric}>Stored qty</th>
+                    <th className={styles.numeric}>After import</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {reconcile.updates.map((row) => (
+                    <tr key={`u-${row.externalTradeId}`}>
+                      <td>
+                        <strong>{row.symbol}</strong>
+                      </td>
+                      <td>{row.purchasedAt}</td>
+                      <td className={styles.numeric}>{row.storedQuantity}</td>
+                      <td className={styles.numeric}>{row.quantity}</td>
+                    </tr>
+                  ))}
+                  {reconcile.closes.map((lot) => (
+                    <tr key={`c-${lot.externalTradeId}`}>
+                      <td>
+                        <strong>{lot.symbol}</strong>
+                      </td>
+                      <td>—</td>
+                      <td className={styles.numeric}>{lot.quantity}</td>
+                      <td className={styles.numeric}>sold, removed</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
           {preview.errors.length > 0 && noteSummary && (
             <details className={styles.errors}>
               <summary>
@@ -483,7 +584,7 @@ export function ImportWizard() {
             </details>
           )}
 
-          {preview.toInsert.length > 0 && (
+          {hasChanges && (
             <label className={styles.importName}>
               Import name
               <input

@@ -1,9 +1,10 @@
-export type ImportBroker = "ibkr" | "binance" | "cryptocom";
+export type ImportBroker = "ibkr" | "binance" | "cryptocom" | "revolutx";
 
 const BROKER_LABELS: Record<ImportBroker, string> = {
   ibkr: "Interactive Brokers",
   binance: "Binance",
   cryptocom: "Crypto.com",
+  revolutx: "Revolut X",
 };
 
 export function suggestImportBatchName(

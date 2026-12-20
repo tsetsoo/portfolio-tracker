@@ -77,7 +77,8 @@ export function migrate(db: Database.Database): void {
     CREATE TABLE IF NOT EXISTS import_batches (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
-      broker TEXT NOT NULL CHECK (broker IN ('ibkr','binance','cryptocom')),
+      broker TEXT NOT NULL
+        CHECK (broker IN ('ibkr','binance','cryptocom','revolutx')),
       source_detail TEXT,
       created_at TEXT NOT NULL,
       file_names_json TEXT NOT NULL DEFAULT '[]',
@@ -193,6 +194,7 @@ export function migrate(db: Database.Database): void {
   `);
 
   rebuildPriceCacheWithCurrencyKey(db);
+  widenImportBatchBrokers(db);
 
   // Existing DBs created before import_batch_id: add the column safely.
   if (hasColumn(db, "lots", "id") && !hasColumn(db, "lots", "import_batch_id")) {
@@ -403,6 +405,51 @@ function widenWalletChainChecks(db: Database.Database): void {
   } finally {
     db.exec(`PRAGMA foreign_keys = ON`);
   }
+}
+
+/**
+ * Rebuild import_batches when its broker CHECK predates Revolut X. Nothing
+ * references the table by foreign key (lots carry import_batch_id as plain
+ * text), so a copy-and-rename keeps every batch and its id.
+ */
+function widenImportBatchBrokers(db: Database.Database): void {
+  const row = db
+    .prepare(
+      `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'import_batches'`,
+    )
+    .get() as { sql: string } | undefined;
+  if (!row || row.sql.includes("'revolutx'")) return;
+
+  db.transaction(() => {
+    db.exec(`
+      CREATE TABLE import_batches_new (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        broker TEXT NOT NULL
+          CHECK (broker IN ('ibkr','binance','cryptocom','revolutx')),
+        source_detail TEXT,
+        created_at TEXT NOT NULL,
+        file_names_json TEXT NOT NULL DEFAULT '[]',
+        lots_inserted INTEGER NOT NULL DEFAULT 0,
+        duplicates INTEGER NOT NULL DEFAULT 0,
+        closed_count INTEGER NOT NULL DEFAULT 0,
+        skipped_count INTEGER NOT NULL DEFAULT 0,
+        symbols_touched_json TEXT NOT NULL DEFAULT '[]',
+        notes_json TEXT NOT NULL DEFAULT '[]'
+      );
+      INSERT INTO import_batches_new (
+        id, name, broker, source_detail, created_at, file_names_json,
+        lots_inserted, duplicates, closed_count, skipped_count,
+        symbols_touched_json, notes_json
+      )
+      SELECT id, name, broker, source_detail, created_at, file_names_json,
+             lots_inserted, duplicates, closed_count, skipped_count,
+             symbols_touched_json, notes_json
+      FROM import_batches;
+      DROP TABLE import_batches;
+      ALTER TABLE import_batches_new RENAME TO import_batches;
+    `);
+  })();
 }
 
 function transferSourceAllowsBinance(db: Database.Database): boolean {

@@ -11,6 +11,8 @@ import {
   type ImportBroker,
   updateImportBatchSummary,
 } from "@/lib/import/batches";
+import { commitRevolutXImport } from "@/lib/revolutx/commit";
+import type { RevolutXTradeRow } from "@/lib/revolutx/parse";
 import type { ExchangeWithdrawalRow } from "@/lib/wallets/types";
 
 export type CommitImportMeta = {
@@ -27,13 +29,22 @@ export type CommitImportMeta = {
   withdrawals?: ExchangeWithdrawalRow[];
   /** Binance withdraw import: replace open lots for these symbols. */
   replaceSymbols?: string[];
+  /** Revolut X: stored lots the statement shows fully sold. */
+  closedTradeIds?: string[];
 };
 
-type TradeRow = IbkrTradeRow | BinanceTradeRow | CryptoComTradeRow;
+type TradeRow =
+  | IbkrTradeRow
+  | BinanceTradeRow
+  | CryptoComTradeRow
+  | RevolutXTradeRow;
 
 export type CommitImportResult = {
   inserted: number;
   batchId: string;
+  /** Revolut X reconciliation: stored lots shrunk / deleted. */
+  updated?: number;
+  closed?: number;
 };
 
 function symbolsTouched(rows: TradeRow[]): string[] {
@@ -62,6 +73,8 @@ export function commitImportWithBatch(
 
     const options = { importBatchId: batch.id };
     let inserted = 0;
+    let updated: number | undefined;
+    let closed: number | undefined;
     switch (meta.broker) {
       case "ibkr":
         inserted = commitIbkrImport(db, rows as IbkrTradeRow[], options)
@@ -81,6 +94,13 @@ export function commitImportWithBatch(
           withdrawals: meta.withdrawals,
         }).inserted;
         break;
+      case "revolutx":
+        ({ inserted, updated, closed } = commitRevolutXImport(
+          db,
+          rows as RevolutXTradeRow[],
+          { ...options, closedTradeIds: meta.closedTradeIds },
+        ));
+        break;
     }
 
     updateImportBatchSummary(db, batch.id, {
@@ -92,6 +112,6 @@ export function commitImportWithBatch(
       notes: meta.notes ?? [],
     });
 
-    return { inserted, batchId: batch.id };
+    return { inserted, batchId: batch.id, updated, closed };
   })();
 }

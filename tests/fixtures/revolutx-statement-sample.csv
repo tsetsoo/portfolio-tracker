@@ -1,0 +1,12 @@
+Symbol,Type,Quantity,Price,Value,Fees,Date
+DOT,Sell,0.5,12.50 BGN,6.25 BGN,0.10 BGN,"14 Jul 2022, 03:19:12"
+EUR,Other,,,€1000.00,€0.00,"2 Nov 2026, 15:33:11"
+BTC,Buy - Revolut X,0.01,"€50,000.00",€500.00,€0.45,"2 Nov 2026, 15:33:27"
+ETH,Buy - Revolut X,0.25,€2000.00,€500.00,€0.45,"2 Nov 2026, 15:33:37"
+EUR,Buy,,,€300.00,$1.00,"3 Nov 2026, 10:00:00"
+USD,Sell,,,$330.00,$1.00,"3 Nov 2026, 10:00:00"
+BTC,Buy - Revolut X,0.005,$60000.00,$300.00,$0.27,"3 Nov 2026, 10:00:05"
+DOT,Learn reward,0.3,,,,"13 Jul 2022, 22:46:38"
+DOT,Learn reward,0.2,,,,"13 Jul 2022, 22:49:37"
+CRO,Learn reward,2.5,,,,"11 Aug 2024, 10:45:33"
+CRO,Sell,1,€0.08,€0.09,€0.01,"28 Jan 2026, 13:51:03"
