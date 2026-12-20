@@ -22,6 +22,10 @@ import { Page } from "@/components/ui/PageHeader";
 import { SectionHeading } from "@/components/ui/SectionHeading";
 import { RefreshIcon } from "@/components/ui/icons";
 import type { HoldingType, ValuedHolding } from "@/lib/domain/types";
+import {
+  combineCryptoByCoin,
+  type CombinedCryptoHolding,
+} from "@/lib/portfolio/combine-crypto";
 
 const SECTIONS: Array<{
   type: HoldingType;
@@ -33,7 +37,7 @@ const SECTIONS: Array<{
   { type: "manual", title: "Manual", eyebrow: "Entered by you" },
 ];
 
-function sortHoldings(holdings: ValuedHolding[]): ValuedHolding[] {
+function sortHoldings<T extends ValuedHolding>(holdings: T[]): T[] {
   return [...holdings].sort((a, b) => {
     const byValue = b.currentValueBase - a.currentValueBase;
     if (byValue !== 0) return byValue;
@@ -52,7 +56,12 @@ function HoldingsSection({
 }: {
   title: string;
   eyebrow: string;
-  holdings: ValuedHolding[];
+  holdings: Array<
+    ValuedHolding &
+      Partial<
+        Pick<CombinedCryptoHolding, "parts" | "spotPrice" | "costPartial">
+      >
+  >;
   currency: string;
   totalBase: number;
 }) {
@@ -236,9 +245,15 @@ export function DashboardClient() {
               title={section.title}
               eyebrow={section.eyebrow}
               holdings={sortHoldings(
-                data.valuation.holdings.filter(
-                  (item) => item.holding.type === section.type,
-                ),
+                section.type === "crypto"
+                  ? combineCryptoByCoin(
+                      data.valuation.holdings.filter(
+                        (item) => item.holding.type === "crypto",
+                      ),
+                    )
+                  : data.valuation.holdings.filter(
+                      (item) => item.holding.type === section.type,
+                    ),
               )}
               currency={data.valuation.baseCurrency}
               totalBase={data.valuation.totalBase}
