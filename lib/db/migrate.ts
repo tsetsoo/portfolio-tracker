@@ -191,6 +191,28 @@ export function migrate(db: Database.Database): void {
       locked_until TEXT
     );
     INSERT OR IGNORE INTO alert_pass_lock (id, locked_until) VALUES (1, NULL);
+
+    -- One row per broker sync (see lib/sync/run.ts), so the Import page can
+    -- show when each source last synced and what it changed.
+    CREATE TABLE IF NOT EXISTS sync_runs (
+      id TEXT PRIMARY KEY,
+      source TEXT NOT NULL,
+      started_at TEXT NOT NULL,
+      finished_at TEXT,
+      ok INTEGER NOT NULL DEFAULT 0,
+      dry_run INTEGER NOT NULL DEFAULT 0,
+      summary_json TEXT NOT NULL DEFAULT '{}',
+      error TEXT
+    );
+    CREATE INDEX IF NOT EXISTS sync_runs_source_started
+      ON sync_runs (source, started_at);
+
+    -- Lease per source so the scheduler and a "Sync now" click, which may
+    -- run on different connections (see lib/db/client.ts), never overlap.
+    CREATE TABLE IF NOT EXISTS sync_lock (
+      source TEXT PRIMARY KEY,
+      locked_until TEXT
+    );
   `);
 
   rebuildPriceCacheWithCurrencyKey(db);

@@ -30,6 +30,45 @@ npm test
 
 USDT/USDC lots convert via USD for FX. Unsupported CoinGecko symbols import as lots but stay unpriced until mapped.
 
+## Automatic sync (Interactive Brokers, Revolut X)
+
+Once a day (after `SYNC_HOUR`, default 6, local time) the server pulls each
+configured broker and makes its lots match what the broker holds now: new
+positions are added, changed ones corrected, sold ones removed. Lots entered
+by hand and other brokers are never touched. The first sync replaces lots
+from earlier CSV imports of the same broker. Import → **Broker sync** shows
+the last result and has **Preview** (changes nothing) and **Sync now**.
+A failed sync changes nothing and is retried an hour later.
+
+Credentials go in the server's env file (on the Mac host,
+`~/server/services/portfolio/env`), then restart the service.
+
+**Interactive Brokers** (Flex Web Service, read-only):
+
+1. Client Portal → Performance & Reports → Flex Queries → create an
+   *Activity Flex Query* with the **Open Positions** section, options
+   **Lot**, all fields (at least symbol, conid, position, costBasisPrice,
+   currency, assetCategory, openDateTime), format **XML**, period
+   **Last Business Day**. Note its Query ID.
+2. Same page → Flex Web Service Configuration → enable it and generate a
+   token (valid up to a year; renew it when the sync starts failing).
+3. `IBKR_FLEX_TOKEN=…` and `IBKR_FLEX_QUERY_ID=…`
+
+**Revolut X** (REST API, signed with an Ed25519 key that never leaves the server):
+
+1. Make a key pair:
+   `openssl genpkey -algorithm ed25519 -out revolutx-private.pem && chmod 600 revolutx-private.pem`
+   and print the public half with `openssl pkey -in revolutx-private.pem -pubout`.
+2. Revolut X web app → Profile → API keys → create a key with that public
+   key; don't give it trading permission if offered.
+3. `REVOLUTX_API_KEY=…` and `REVOLUTX_PRIVATE_KEY_PATH=/absolute/path/revolutx-private.pem`
+4. Optional: `REVOLUTX_HISTORY_START=2021-01-01` (when your Revolut X
+   history begins; the API serves it 30 days at a time, so a sync takes a
+   couple of minutes). If the history does not add up to the balances
+   Revolut X reports, the sync stops and changes nothing.
+
+`SYNC_ENABLED=0` turns the schedule off (it is on in production).
+
 ## Raspberry Pi (Tailscale)
 
 Same layout idea as the todo app (`/opt/todo` → `/opt/portfolio`). Listens on **`:8081`** so it does not clash with todo on `:8080`.
