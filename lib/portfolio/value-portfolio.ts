@@ -15,6 +15,7 @@ import {
   HANDPICKED_OVERVIEW_CRYPTO,
   valueHandpickedCrypto,
 } from "@/lib/portfolio/handpicked-crypto";
+import { coingeckoIdForSymbol } from "@/lib/quotes/crypto-coingecko";
 import { createQuoteService } from "@/lib/quotes/service";
 import type { Quote, QuoteService } from "@/lib/quotes/types";
 import { getSettings } from "@/lib/settings";
@@ -356,7 +357,12 @@ export async function valuePortfolio(
       ...cryptoHoldingSymbols,
       ...walletSymbols,
       ...handpickedSymbols,
-      ...venuePositions.map((position) => position.holding.symbol!),
+      // A coin the price provider does not list can never be priced; asking
+      // for it would flag every valuation outdated, and an outdated
+      // valuation never writes the daily snapshot. It shows as unpriced.
+      ...venuePositions
+        .map((position) => position.holding.symbol!)
+        .filter((symbol) => coingeckoIdForSymbol(symbol) != null),
     ]),
   ];
 
@@ -414,12 +420,24 @@ export async function valuePortfolio(
     const quote = cryptoQuotes.get(position.symbol.toUpperCase());
     if (quote) currencies.add(quote.currency);
   }
+  // Venue lot cost currencies only feed cost basis, so a missing rate leaves
+  // that row's cost blank rather than marking the whole valuation outdated.
+  const costOnlyCurrencies = new Set<string>();
   for (const position of venuePositions) {
-    for (const lot of position.lots) currencies.add(lot.costCurrency);
+    for (const lot of position.lots) {
+      if (!currencies.has(lot.costCurrency)) {
+        costOnlyCurrencies.add(lot.costCurrency);
+      }
+    }
     const quote = cryptoQuotes.get(position.holding.symbol!);
-    if (quote) currencies.add(quote.currency);
+    if (quote) {
+      currencies.add(quote.currency);
+      costOnlyCurrencies.delete(quote.currency);
+    }
   }
   currencies.delete(baseCurrency);
+  costOnlyCurrencies.delete(baseCurrency);
+  for (const currency of currencies) costOnlyCurrencies.delete(currency);
 
   const fxRates: Record<string, number> = {};
   await Promise.all(
@@ -430,6 +448,16 @@ export async function valuePortfolio(
         pricesOutdated ||= fx.stale;
       } catch {
         pricesOutdated = true;
+      }
+    }),
+  );
+  await Promise.all(
+    [...costOnlyCurrencies].map(async (currency) => {
+      try {
+        const fx = await getFxRate(currency, baseCurrency, fetchOpts);
+        fxRates[`${currency}>${baseCurrency}`] = fx.rate;
+      } catch {
+        // Cost basis for lots in this currency shows as unknown.
       }
     }),
   );
@@ -475,17 +503,30 @@ export async function valuePortfolio(
   pricesOutdated ||= handpickedResult.pricesOutdated;
 
   const venueValued = venuePositions.map(({ holding, lots }) => {
+    const price = cryptoQuotes.get(holding.symbol!) ?? null;
     try {
-      return valueHolding({
-        holding,
-        lots,
-        price: cryptoQuotes.get(holding.symbol!) ?? null,
-        baseCurrency,
-        fxRates,
-      });
+      return valueHolding({ holding, lots, price, baseCurrency, fxRates });
     } catch {
-      pricesOutdated = true;
-      return unpricedHolding(holding, lots);
+      // Only a cost-currency rate can be missing here (a missing market
+      // rate was already flagged above). Keep the market value, drop cost.
+      const quantity = lots.reduce((sum, lot) => sum + lot.quantity, 0);
+      let currentValueBase = 0;
+      if (price) {
+        const rate =
+          price.currency === baseCurrency
+            ? 1
+            : fxRates[`${price.currency}>${baseCurrency}`];
+        currentValueBase = rate == null ? 0 : quantity * price.price * rate;
+      }
+      return {
+        holding,
+        quantity,
+        avgCostPerUnit: null,
+        currentValueBase,
+        costBasisBase: null,
+        unrealizedPlBase: null,
+        unrealizedPlPct: null,
+      };
     }
   });
 

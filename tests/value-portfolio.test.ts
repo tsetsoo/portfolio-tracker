@@ -330,4 +330,54 @@ describe("valuePortfolio", () => {
     });
     expect(valuation.holdings.map((h) => h.holding.id)).toEqual(["btc"]);
   });
+
+  it("keeps prices current when a Revolut X coin is unlisted or a cost rate is missing", async () => {
+    const db = makeDb();
+    db.exec(`
+      UPDATE settings SET base_currency = 'EUR' WHERE id = 1;
+      INSERT INTO holdings
+        (id, type, symbol, name, quote_currency, manual_value, notes, updated_at)
+      VALUES
+        ('btc', 'crypto', 'BTC', 'BTC', 'EUR', NULL, NULL, '2026-07-20'),
+        ('zzz', 'crypto', 'ZZZNOTACOIN', 'ZZZ', 'EUR', NULL, NULL, '2026-07-20');
+      INSERT INTO lots
+        (id, holding_id, quantity, cost_per_unit, cost_currency, purchased_at, fees, external_trade_id)
+      VALUES
+        ('l1', 'btc', 0.01, 50000, 'XTS', '2026-11-02', 0, 'revolutx:aaa'),
+        ('l2', 'zzz', 5, 1, 'EUR', '2026-11-02', 0, 'revolutx:bbb');
+    `);
+    const asked: string[] = [];
+
+    const valuation = await valueOverviewPortfolio(db, {
+      getCryptoQuotes: async (symbols) => {
+        asked.push(...symbols);
+        return new Map(
+          symbols.map((symbol) => [
+            symbol,
+            { price: 40000, currency: "EUR", stale: false, fetchedAt: "2026-12-20T00:00:00.000Z" },
+          ]),
+        );
+      },
+      getQuote: async () => {
+        throw new Error("no equities here");
+      },
+      getFxRate: async (from) => {
+        if (from === "XTS") throw new Error("not quoted");
+        return { rate: 1, stale: false };
+      },
+    });
+
+    expect(asked).not.toContain("ZZZNOTACOIN");
+    expect(valuation.pricesOutdated).toBe(false);
+    const byId = new Map(valuation.holdings.map((h) => [h.holding.id, h]));
+    expect(byId.get("revolutx:BTC")).toMatchObject({
+      quantity: 0.01,
+      currentValueBase: 400,
+      costBasisBase: null,
+    });
+    expect(byId.get("revolutx:ZZZNOTACOIN")).toMatchObject({
+      quantity: 5,
+      currentValueBase: 0,
+    });
+  });
 });
