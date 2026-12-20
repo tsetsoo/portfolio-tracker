@@ -295,8 +295,13 @@ export async function valuePortfolio(
   opts: ValuePortfolioOptions = {},
 ): Promise<PortfolioValuation> {
   const baseCurrency = getSettings(db).baseCurrency;
-  const holdings = readHoldings(db, opts.holdingTypes);
   const allLots = readLots(db);
+  // A holding whose lots were all sold (a sync or import closed them) is
+  // kept for its notes but is worth nothing: leave it off the valuation.
+  const withLots = new Set(allLots.map((lot) => lot.holdingId));
+  const holdings = readHoldings(db, opts.holdingTypes).filter(
+    (holding) => holding.type === "manual" || withLots.has(holding.id),
+  );
   const quoteService = createQuoteService(db, globalThis.fetch);
   const getQuote = opts.getQuote ?? quoteService.getQuote;
   const getCryptoQuotes: QuoteService["getCryptoQuotes"] =
