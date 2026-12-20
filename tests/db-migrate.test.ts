@@ -223,4 +223,50 @@ describe("migrate", () => {
 
     db.close();
   });
+
+  it("widens import_batches to allow revolutx, keeping existing batches", () => {
+    const file = path.join(os.tmpdir(), `pt-batches-${Date.now()}.db`);
+    tmpFiles.push(file);
+    const db = new Database(file);
+    db.exec(`
+      CREATE TABLE import_batches (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        broker TEXT NOT NULL CHECK (broker IN ('ibkr','binance','cryptocom')),
+        source_detail TEXT,
+        created_at TEXT NOT NULL,
+        file_names_json TEXT NOT NULL DEFAULT '[]',
+        lots_inserted INTEGER NOT NULL DEFAULT 0,
+        duplicates INTEGER NOT NULL DEFAULT 0,
+        closed_count INTEGER NOT NULL DEFAULT 0,
+        skipped_count INTEGER NOT NULL DEFAULT 0,
+        symbols_touched_json TEXT NOT NULL DEFAULT '[]',
+        notes_json TEXT NOT NULL DEFAULT '[]'
+      );
+      INSERT INTO import_batches (id, name, broker, created_at, lots_inserted)
+      VALUES ('b1', 'Old CDC', 'cryptocom', '2026-01-01T00:00:00Z', 7);
+    `);
+
+    migrate(db);
+    migrate(db);
+
+    expect(
+      db.prepare("SELECT id, name, broker, lots_inserted FROM import_batches").all(),
+    ).toEqual([{ id: "b1", name: "Old CDC", broker: "cryptocom", lots_inserted: 7 }]);
+    expect(() =>
+      db
+        .prepare(
+          "INSERT INTO import_batches (id, name, broker, created_at) VALUES ('b2', 'RX', 'revolutx', '2026-12-20')",
+        )
+        .run(),
+    ).not.toThrow();
+    expect(() =>
+      db
+        .prepare(
+          "INSERT INTO import_batches (id, name, broker, created_at) VALUES ('b3', 'X', 'kraken', '2026-12-20')",
+        )
+        .run(),
+    ).toThrow();
+    db.close();
+  });
 });

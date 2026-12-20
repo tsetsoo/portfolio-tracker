@@ -26,6 +26,7 @@ npm test
 - **Interactive Brokers** — Import → IBKR → Flex/Activity trades CSV (equities)
 - **Binance** — Import → Binance → Spot Trade History (buys netted FIFO against sells) **or** Auto-Invest History (Success buys)
 - **Crypto.com** — Import → Crypto.com → App or Exchange CSV (buys/sells/withdrawals netted FIFO; combine date-range exports first)
+- **Revolut X** — Import → Revolut X → account statement CSV (buys costed from Value plus fee; Learn rewards are zero-cost lots; sells and withdrawals netted FIFO; fiat deposits/conversions skipped; a later statement shrinks or removes lots already imported that have since been sold; one file at a time)
 
 USDT/USDC lots convert via USD for FX. Unsupported CoinGecko symbols import as lots but stay unpriced until mapped.
 

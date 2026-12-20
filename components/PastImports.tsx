@@ -14,6 +14,7 @@ const BROKER_LABELS: Record<ImportBroker, string> = {
   ibkr: "Interactive Brokers",
   binance: "Binance",
   cryptocom: "Crypto.com",
+  revolutx: "Revolut X",
 };
 
 function formatWhen(iso: string): string {
