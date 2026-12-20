@@ -2,7 +2,10 @@ import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { migrate } from "@/lib/db/migrate";
-import { valuePortfolio } from "@/lib/portfolio/value-portfolio";
+import {
+  valueOverviewPortfolio,
+  valuePortfolio,
+} from "@/lib/portfolio/value-portfolio";
 import type { QuoteService } from "@/lib/quotes/types";
 
 const databases: Database.Database[] = [];
@@ -260,5 +263,71 @@ describe("valuePortfolio", () => {
       pricesOutdated: false,
       asOf: "2026-07-25T12:00:00.000Z",
     });
+  });
+
+  it("shows Revolut X lots on the overview, where other exchange lots stay out", async () => {
+    const db = makeDb();
+    db.exec(`
+      UPDATE settings SET base_currency = 'EUR' WHERE id = 1;
+      INSERT INTO holdings
+        (id, type, symbol, name, quote_currency, manual_value, notes, updated_at)
+      VALUES
+        ('btc', 'crypto', 'BTC', 'BTC', 'CRO', NULL, NULL, '2026-07-20');
+      INSERT INTO lots
+        (id, holding_id, quantity, cost_per_unit, cost_currency, purchased_at, fees, external_trade_id)
+      VALUES
+        ('l1', 'btc', 0.01, 50000, 'EUR', '2026-11-02', 1, 'revolutx:aaa'),
+        ('l2', 'btc', 0.005, 60000, 'USD', '2026-11-03', 0, 'revolutx:bbb'),
+        ('l3', 'btc', 0.5, 10000, 'EUR', '2021-01-01', 0, 'cryptocom:old');
+    `);
+
+    const valuation = await valueOverviewPortfolio(db, {
+      getCryptoQuotes: async (symbols) =>
+        new Map(
+          symbols.map((symbol) => [
+            symbol,
+            {
+              price: 40000,
+              currency: "EUR",
+              stale: false,
+              fetchedAt: "2026-12-20T00:00:00.000Z",
+            },
+          ]),
+        ),
+      getQuote: async () => {
+        throw new Error("no equities here");
+      },
+      getFxRate: async (from) => ({
+        rate: from === "USD" ? 0.9 : 1,
+        stale: false,
+      }),
+    });
+
+    const btc = valuation.holdings.filter((h) => h.holding.symbol === "BTC");
+    expect(btc).toHaveLength(1);
+    expect(btc[0]).toMatchObject({
+      holding: { id: "revolutx:BTC", name: "On Revolut X" },
+      quantity: 0.015,
+      currentValueBase: 600,
+      // €501 for the EUR lot, $300 × 0.9 = €270 for the USD lot.
+      costBasisBase: 771,
+    });
+  });
+
+  it("leaves Revolut X rows out when exchange crypto holdings are valued directly", async () => {
+    const db = makeDb();
+    db.exec(`
+      INSERT INTO holdings
+        (id, type, symbol, name, quote_currency, manual_value, notes, updated_at)
+      VALUES ('btc', 'crypto', 'BTC', 'BTC', 'EUR', NULL, NULL, '2026-07-20');
+      INSERT INTO lots
+        (id, holding_id, quantity, cost_per_unit, cost_currency, purchased_at, fees, external_trade_id)
+      VALUES ('l1', 'btc', 0.01, 50000, 'EUR', '2026-11-02', 0, 'revolutx:aaa');
+    `);
+    const valuation = await valuePortfolio(db, {
+      getCryptoQuotes: async () => new Map(),
+      getFxRate: async () => ({ rate: 1, stale: false }),
+    });
+    expect(valuation.holdings.map((h) => h.holding.id)).toEqual(["btc"]);
   });
 });

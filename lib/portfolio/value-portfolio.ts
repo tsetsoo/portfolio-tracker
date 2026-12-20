@@ -130,6 +130,70 @@ function unpricedHolding(holding: Holding, lots: Lot[]): ValuedHolding {
   };
 }
 
+/**
+ * Exchange lot namespaces trusted on the overview as they are. Most exchange
+ * lots are left out there (the Crypto.com/Binance FIFO leftovers are messy
+ * and the handpicked list curates them instead), but a Revolut X statement
+ * is complete and reconciled on every import, so its open lots are exactly
+ * what is still on Revolut X.
+ */
+const VENUE_LOT_SOURCES = [
+  { prefix: "revolutx:", key: "revolutx", label: "On Revolut X" },
+] as const;
+
+type VenuePosition = { holding: Holding; lots: Lot[] };
+
+function readVenuePositions(db: Database.Database): VenuePosition[] {
+  const positions: VenuePosition[] = [];
+  for (const source of VENUE_LOT_SOURCES) {
+    const rows = db
+      .prepare(
+        `SELECT l.*, UPPER(h.symbol) AS symbol
+         FROM lots l JOIN holdings h ON h.id = l.holding_id
+         WHERE h.type = 'crypto' AND h.symbol IS NOT NULL
+           AND l.external_trade_id LIKE ? AND l.quantity > 0
+         ORDER BY l.purchased_at, l.id`,
+      )
+      .all(`${source.prefix}%`) as Array<LotRow & { symbol: string }>;
+
+    const bySymbol = new Map<string, Lot[]>();
+    for (const row of rows) {
+      const lots = bySymbol.get(row.symbol) ?? [];
+      lots.push({
+        id: row.id,
+        holdingId: `${source.key}:${row.symbol}`,
+        quantity: row.quantity,
+        costPerUnit: row.cost_per_unit,
+        costCurrency: row.cost_currency,
+        purchasedAt: row.purchased_at,
+        fees: row.fees,
+        externalTradeId: row.external_trade_id,
+        importBatchId: row.import_batch_id ?? null,
+      });
+      bySymbol.set(row.symbol, lots);
+    }
+
+    for (const [symbol, lots] of [...bySymbol].sort(([a], [b]) =>
+      a.localeCompare(b),
+    )) {
+      positions.push({
+        holding: {
+          id: `${source.key}:${symbol}`,
+          type: "crypto",
+          symbol,
+          name: source.label,
+          quoteCurrency: "EUR",
+          manualValue: null,
+          notes: source.label,
+          updatedAt: new Date(0).toISOString(),
+        },
+        lots,
+      });
+    }
+  }
+  return positions;
+}
+
 function walletSyntheticHolding(asset: string): Holding {
   return {
     id: `wallet:${asset}`,
@@ -269,6 +333,14 @@ export async function valuePortfolio(
   const handpicked = opts.includeHandpickedCrypto
     ? HANDPICKED_OVERVIEW_CRYPTO
     : [];
+  // Only where exchange crypto holdings are otherwise left out: a valuation
+  // that includes them already counts these lots under their holding.
+  const venuePositions =
+    opts.includeHandpickedCrypto &&
+    opts.holdingTypes != null &&
+    !opts.holdingTypes.includes("crypto")
+      ? readVenuePositions(db)
+      : [];
 
   const equityHoldings = holdings.filter(
     (h): h is Holding & { type: "equity"; symbol: string } =>
@@ -284,6 +356,7 @@ export async function valuePortfolio(
       ...cryptoHoldingSymbols,
       ...walletSymbols,
       ...handpickedSymbols,
+      ...venuePositions.map((position) => position.holding.symbol!),
     ]),
   ];
 
@@ -341,6 +414,11 @@ export async function valuePortfolio(
     const quote = cryptoQuotes.get(position.symbol.toUpperCase());
     if (quote) currencies.add(quote.currency);
   }
+  for (const position of venuePositions) {
+    for (const lot of position.lots) currencies.add(lot.costCurrency);
+    const quote = cryptoQuotes.get(position.holding.symbol!);
+    if (quote) currencies.add(quote.currency);
+  }
   currencies.delete(baseCurrency);
 
   const fxRates: Record<string, number> = {};
@@ -396,10 +474,26 @@ export async function valuePortfolio(
   );
   pricesOutdated ||= handpickedResult.pricesOutdated;
 
+  const venueValued = venuePositions.map(({ holding, lots }) => {
+    try {
+      return valueHolding({
+        holding,
+        lots,
+        price: cryptoQuotes.get(holding.symbol!) ?? null,
+        baseCurrency,
+        fxRates,
+      });
+    } catch {
+      pricesOutdated = true;
+      return unpricedHolding(holding, lots);
+    }
+  });
+
   const combined = [
     ...valuedHoldings,
     ...walletValued,
     ...handpickedResult.holdings,
+    ...venueValued,
   ];
 
   return {
