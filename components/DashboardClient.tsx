@@ -16,6 +16,7 @@ import { HoldingsList } from "@/components/HoldingsList";
 import { HoldingsTable } from "@/components/HoldingsTable";
 import { NetWorthHeader } from "@/components/NetWorthHeader";
 import { OutdatedBanner } from "@/components/OutdatedBanner";
+import { SyncProblemsBanner } from "@/components/SyncProblemsBanner";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
 import { Page } from "@/components/ui/PageHeader";
@@ -204,6 +205,12 @@ export function DashboardClient() {
         </div>
       ) : (
         <>
+          {(data.syncProblems?.length ?? 0) > 0 && (
+            <div className="mb-4">
+              <SyncProblemsBanner problems={data.syncProblems} />
+            </div>
+          )}
+
           {(data.valuation.pricesOutdated || isRefreshing) && (
             <div className="mb-4">
               <OutdatedBanner />
