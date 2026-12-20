@@ -15,6 +15,7 @@ import {
   HANDPICKED_OVERVIEW_CRYPTO,
   valueHandpickedCrypto,
 } from "@/lib/portfolio/handpicked-crypto";
+import { coingeckoIdForSymbol } from "@/lib/quotes/crypto-coingecko";
 import { createQuoteService } from "@/lib/quotes/service";
 import type { Quote, QuoteService } from "@/lib/quotes/types";
 import { getSettings } from "@/lib/settings";
@@ -128,6 +129,70 @@ function unpricedHolding(holding: Holding, lots: Lot[]): ValuedHolding {
     unrealizedPlBase: null,
     unrealizedPlPct: null,
   };
+}
+
+/**
+ * Exchange lot namespaces trusted on the overview as they are. Most exchange
+ * lots are left out there (the Crypto.com/Binance FIFO leftovers are messy
+ * and the handpicked list curates them instead), but a Revolut X statement
+ * is complete and reconciled on every import, so its open lots are exactly
+ * what is still on Revolut X.
+ */
+const VENUE_LOT_SOURCES = [
+  { prefix: "revolutx:", key: "revolutx", label: "On Revolut X" },
+] as const;
+
+type VenuePosition = { holding: Holding; lots: Lot[] };
+
+function readVenuePositions(db: Database.Database): VenuePosition[] {
+  const positions: VenuePosition[] = [];
+  for (const source of VENUE_LOT_SOURCES) {
+    const rows = db
+      .prepare(
+        `SELECT l.*, UPPER(h.symbol) AS symbol
+         FROM lots l JOIN holdings h ON h.id = l.holding_id
+         WHERE h.type = 'crypto' AND h.symbol IS NOT NULL
+           AND l.external_trade_id LIKE ? AND l.quantity > 0
+         ORDER BY l.purchased_at, l.id`,
+      )
+      .all(`${source.prefix}%`) as Array<LotRow & { symbol: string }>;
+
+    const bySymbol = new Map<string, Lot[]>();
+    for (const row of rows) {
+      const lots = bySymbol.get(row.symbol) ?? [];
+      lots.push({
+        id: row.id,
+        holdingId: `${source.key}:${row.symbol}`,
+        quantity: row.quantity,
+        costPerUnit: row.cost_per_unit,
+        costCurrency: row.cost_currency,
+        purchasedAt: row.purchased_at,
+        fees: row.fees,
+        externalTradeId: row.external_trade_id,
+        importBatchId: row.import_batch_id ?? null,
+      });
+      bySymbol.set(row.symbol, lots);
+    }
+
+    for (const [symbol, lots] of [...bySymbol].sort(([a], [b]) =>
+      a.localeCompare(b),
+    )) {
+      positions.push({
+        holding: {
+          id: `${source.key}:${symbol}`,
+          type: "crypto",
+          symbol,
+          name: source.label,
+          quoteCurrency: "EUR",
+          manualValue: null,
+          notes: source.label,
+          updatedAt: new Date(0).toISOString(),
+        },
+        lots,
+      });
+    }
+  }
+  return positions;
 }
 
 function walletSyntheticHolding(asset: string): Holding {
@@ -269,6 +334,14 @@ export async function valuePortfolio(
   const handpicked = opts.includeHandpickedCrypto
     ? HANDPICKED_OVERVIEW_CRYPTO
     : [];
+  // Only where exchange crypto holdings are otherwise left out: a valuation
+  // that includes them already counts these lots under their holding.
+  const venuePositions =
+    opts.includeHandpickedCrypto &&
+    opts.holdingTypes != null &&
+    !opts.holdingTypes.includes("crypto")
+      ? readVenuePositions(db)
+      : [];
 
   const equityHoldings = holdings.filter(
     (h): h is Holding & { type: "equity"; symbol: string } =>
@@ -284,6 +357,12 @@ export async function valuePortfolio(
       ...cryptoHoldingSymbols,
       ...walletSymbols,
       ...handpickedSymbols,
+      // A coin the price provider does not list can never be priced; asking
+      // for it would flag every valuation outdated, and an outdated
+      // valuation never writes the daily snapshot. It shows as unpriced.
+      ...venuePositions
+        .map((position) => position.holding.symbol!)
+        .filter((symbol) => coingeckoIdForSymbol(symbol) != null),
     ]),
   ];
 
@@ -341,7 +420,24 @@ export async function valuePortfolio(
     const quote = cryptoQuotes.get(position.symbol.toUpperCase());
     if (quote) currencies.add(quote.currency);
   }
+  // Venue lot cost currencies only feed cost basis, so a missing rate leaves
+  // that row's cost blank rather than marking the whole valuation outdated.
+  const costOnlyCurrencies = new Set<string>();
+  for (const position of venuePositions) {
+    for (const lot of position.lots) {
+      if (!currencies.has(lot.costCurrency)) {
+        costOnlyCurrencies.add(lot.costCurrency);
+      }
+    }
+    const quote = cryptoQuotes.get(position.holding.symbol!);
+    if (quote) {
+      currencies.add(quote.currency);
+      costOnlyCurrencies.delete(quote.currency);
+    }
+  }
   currencies.delete(baseCurrency);
+  costOnlyCurrencies.delete(baseCurrency);
+  for (const currency of currencies) costOnlyCurrencies.delete(currency);
 
   const fxRates: Record<string, number> = {};
   await Promise.all(
@@ -352,6 +448,16 @@ export async function valuePortfolio(
         pricesOutdated ||= fx.stale;
       } catch {
         pricesOutdated = true;
+      }
+    }),
+  );
+  await Promise.all(
+    [...costOnlyCurrencies].map(async (currency) => {
+      try {
+        const fx = await getFxRate(currency, baseCurrency, fetchOpts);
+        fxRates[`${currency}>${baseCurrency}`] = fx.rate;
+      } catch {
+        // Cost basis for lots in this currency shows as unknown.
       }
     }),
   );
@@ -396,10 +502,39 @@ export async function valuePortfolio(
   );
   pricesOutdated ||= handpickedResult.pricesOutdated;
 
+  const venueValued = venuePositions.map(({ holding, lots }) => {
+    const price = cryptoQuotes.get(holding.symbol!) ?? null;
+    try {
+      return valueHolding({ holding, lots, price, baseCurrency, fxRates });
+    } catch {
+      // Only a cost-currency rate can be missing here (a missing market
+      // rate was already flagged above). Keep the market value, drop cost.
+      const quantity = lots.reduce((sum, lot) => sum + lot.quantity, 0);
+      let currentValueBase = 0;
+      if (price) {
+        const rate =
+          price.currency === baseCurrency
+            ? 1
+            : fxRates[`${price.currency}>${baseCurrency}`];
+        currentValueBase = rate == null ? 0 : quantity * price.price * rate;
+      }
+      return {
+        holding,
+        quantity,
+        avgCostPerUnit: null,
+        currentValueBase,
+        costBasisBase: null,
+        unrealizedPlBase: null,
+        unrealizedPlPct: null,
+      };
+    }
+  });
+
   const combined = [
     ...valuedHoldings,
     ...walletValued,
     ...handpickedResult.holdings,
+    ...venueValued,
   ];
 
   return {

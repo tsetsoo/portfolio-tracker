@@ -1,5 +1,6 @@
 "use server";
 
+import { isDerivedHoldingId } from "@/lib/portfolio/derived-ids";
 import { revalidatePath } from "next/cache";
 
 import { getDb } from "@/lib/db/client";
@@ -71,11 +72,10 @@ export async function updateManualValue(
 }
 
 export async function deleteHolding(holdingId: string): Promise<void> {
-  if (
-    holdingId.startsWith("wallet:") ||
-    holdingId.startsWith("handpicked:")
-  ) {
-    throw new Error("Cannot delete a derived wallet or handpicked position");
+  if (isDerivedHoldingId(holdingId)) {
+    throw new Error(
+      "Cannot delete a derived wallet, handpicked or Revolut X position",
+    );
   }
   deleteHoldingFromRepo(getDb(), holdingId);
   revalidatePath("/");

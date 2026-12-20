@@ -1,5 +1,6 @@
 "use client";
 
+import { isDerivedHoldingId } from "@/lib/portfolio/derived-ids";
 import {
   deleteHoldingAction,
   updateManualValueAction,
@@ -63,9 +64,7 @@ function HoldingCard({
   const pl = item.unrealizedPlBase;
   const direction = directionOf(pl);
   const isManual = item.holding.type === "manual";
-  const isDerived =
-    item.holding.id.startsWith("wallet:") ||
-    item.holding.id.startsWith("handpicked:");
+  const isDerived = isDerivedHoldingId(item.holding.id);
 
   return (
     <article className="border-b border-line last:border-b-0">
