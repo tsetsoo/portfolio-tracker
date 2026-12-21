@@ -10,11 +10,14 @@ import {
   valueOverviewPortfolio,
   type ValuePortfolioOptions,
 } from "@/lib/portfolio/value-portfolio";
+import { syncProblems, type SyncProblem } from "@/lib/sync/health";
 
 export type DashboardPageData = {
   valuation: PortfolioValuation;
   snapshots: { date: string; totalBase: number }[];
   profitLossPct: number | null;
+  /** Broker syncs that are failing or overdue, for a warning on the overview. */
+  syncProblems: SyncProblem[];
 };
 
 export type HoldingsPageData = {
@@ -59,7 +62,12 @@ export async function loadDashboardPageData(
       ? null
       : (valuation.unrealizedPlBase / valuation.totalCostBase) * 100;
 
-  return { valuation, snapshots, profitLossPct };
+  return {
+    valuation,
+    snapshots,
+    profitLossPct,
+    syncProblems: syncProblems(db, { now: opts.now?.() }),
+  };
 }
 
 export async function loadHoldingsPageData(
